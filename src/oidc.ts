@@ -1,5 +1,17 @@
 import type { DevPrincipal } from "./types.ts";
 
+export const INTERFACE_OAUTH_TOKEN_PREFIX = "taksrv_dev_" as const;
+export const INTERFACE_OAUTH_DEFAULT_TTL_SECONDS = 60;
+export const INTERFACE_OAUTH_MAX_DEV_TTL_SECONDS = 3_600;
+
+const MAX_FORM_BODY_BYTES = 64 * 1024;
+const MAX_BEARER_TOKEN_LENGTH = 8_192;
+const PRUNE_THRESHOLD = 1_000;
+const NO_STORE_HEADERS = {
+  "cache-control": "no-store",
+  pragma: "no-cache",
+} as const;
+
 interface AuthorizationCode {
   readonly clientId: string;
   readonly redirectUri: string;
@@ -18,19 +30,61 @@ export interface AuthenticatedGrant {
   readonly expiresAt: number;
 }
 
+export interface InterfaceOAuthGrant {
+  readonly subject: string;
+  readonly audience: string;
+  readonly scope: string;
+  readonly workspaceId: string;
+  readonly capsuleId?: string;
+  readonly interfaceId: string;
+  readonly interfaceBindingId: string;
+  readonly interfaceResolvedRevision: number;
+  readonly interfaceKey?: string;
+  readonly expiresAt: number;
+}
+
+export interface IssueInterfaceOAuthTokenInput {
+  readonly subject: string;
+  readonly audience: string;
+  readonly scope: string;
+  readonly workspaceId: string;
+  readonly capsuleId?: string;
+  readonly interfaceId: string;
+  readonly interfaceBindingId: string;
+  readonly interfaceResolvedRevision: number;
+  readonly interfaceKey?: string;
+  readonly ttlSeconds?: number;
+  readonly maxTtlSeconds?: number;
+}
+
+export interface IssuedInterfaceOAuthToken {
+  readonly accessToken: string;
+  readonly tokenType: "Bearer";
+  readonly expiresIn: number;
+  readonly expiresAt: number;
+  readonly scope: string;
+  readonly resource: string;
+  readonly claims: Record<string, unknown>;
+}
+
 export interface OidcProviderOptions {
   readonly origin: string;
   readonly principal: DevPrincipal;
   readonly allowedRedirectUris?: readonly string[];
+  readonly now?: () => number;
+  readonly interfaceTokenValidator?: (grant: InterfaceOAuthGrant) => boolean;
 }
 
 export class DevOidcProvider {
   readonly #origin: string;
   readonly #principal: DevPrincipal;
   readonly #allowedRedirectUris: ReadonlySet<string>;
+  readonly #now: () => number;
+  readonly #interfaceTokenValidator: (grant: InterfaceOAuthGrant) => boolean;
   readonly #codes = new Map<string, AuthorizationCode>();
   readonly #accessTokens = new Map<string, AuthenticatedGrant>();
   readonly #refreshTokens = new Map<string, AuthenticatedGrant>();
+  readonly #interfaceTokens = new Map<string, InterfaceOAuthGrant>();
   readonly #keyPair: CryptoKeyPair;
   readonly #jwk: JsonWebKey;
   readonly #kid: string;
@@ -39,6 +93,8 @@ export class DevOidcProvider {
     this.#origin = options.origin.replace(/\/+$/u, "");
     this.#principal = options.principal;
     this.#allowedRedirectUris = new Set(options.allowedRedirectUris ?? []);
+    this.#now = options.now ?? (() => Date.now());
+    this.#interfaceTokenValidator = options.interfaceTokenValidator ?? (() => true);
     this.#keyPair = keyPair;
     this.#jwk = jwk;
     this.#kid = kid;
@@ -97,6 +153,7 @@ export class DevOidcProvider {
     if (!this.#redirectAllowed(redirectUri)) {
       return oauthError("invalid_request", "redirect_uri must be an allowed loopback URI", 400);
     }
+    this.#pruneExpired(this.#codes);
     const code = randomToken();
     this.#codes.set(code, {
       clientId,
@@ -105,7 +162,7 @@ export class DevOidcProvider {
       ...(nonce ? { nonce } : {}),
       scope,
       principal: this.#principal,
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: this.#now() + 5 * 60_000,
     });
     const destination = new URL(redirectUri);
     destination.searchParams.set("code", code);
@@ -114,7 +171,8 @@ export class DevOidcProvider {
   }
 
   async token(request: Request): Promise<Response> {
-    const form = new URLSearchParams(await request.text());
+    const form = await readForm(request);
+    if (form instanceof Response) return form;
     const grantType = form.get("grant_type");
     if (grantType === "authorization_code") return await this.#authorizationCodeGrant(form);
     if (grantType === "refresh_token") return await this.#refreshTokenGrant(form);
@@ -122,45 +180,171 @@ export class DevOidcProvider {
   }
 
   async userinfo(request: Request): Promise<Response> {
-    const grant = this.authenticate(request);
-    if (!grant) return oauthError("invalid_token", "access token is invalid or expired", 401);
+    const token = bearer(request);
+    if (!token) return invalidTokenChallenge();
+
+    const interfaceGrant = this.#interfaceTokens.get(token);
+    if (interfaceGrant) {
+      if (interfaceGrant.expiresAt <= this.#now() || !this.#interfaceTokenValidator(interfaceGrant)) {
+        this.#interfaceTokens.delete(token);
+        return invalidTokenChallenge();
+      }
+      return json(interfaceOAuthClaims(interfaceGrant), 200, NO_STORE_HEADERS);
+    }
+
+    const grant = this.#accessTokens.get(token);
+    if (!grant || grant.expiresAt <= this.#now()) {
+      this.#accessTokens.delete(token);
+      return invalidTokenChallenge();
+    }
     return json({
       sub: grant.publicSubject,
+      aud: grant.clientId,
+      scope: grant.scope,
       email: grant.principal.email,
       email_verified: true,
       name: grant.principal.name,
-    }, 200, { "cache-control": "no-store" });
+    }, 200, NO_STORE_HEADERS);
   }
 
+  /**
+   * Authenticates interactive OIDC access tokens for control-plane routes.
+   * Interface OAuth invocation tokens (`taksrv_dev_*`) are deliberately excluded
+   * so audience-bound invocation credentials can never escalate into control authority.
+   */
   authenticate(request: Request): AuthenticatedGrant | null {
     const token = bearer(request);
     if (!token) return null;
     const grant = this.#accessTokens.get(token);
-    if (!grant || grant.expiresAt <= Date.now()) {
+    if (!grant || grant.expiresAt <= this.#now()) {
       this.#accessTokens.delete(token);
       return null;
     }
     return grant;
   }
 
-  revoke(request: Request): Promise<Response> {
-    return request.text().then((body) => {
-      const token = new URLSearchParams(body).get("token");
-      if (token) {
-        this.#accessTokens.delete(token);
-        this.#refreshTokens.delete(token);
-      }
-      return new Response(null, { status: 200 });
-    });
+  issueInterfaceToken(input: IssueInterfaceOAuthTokenInput): IssuedInterfaceOAuthToken {
+    const maxTtl = input.maxTtlSeconds ?? INTERFACE_OAUTH_DEFAULT_TTL_SECONDS;
+    const ttlSeconds = input.ttlSeconds ?? INTERFACE_OAUTH_DEFAULT_TTL_SECONDS;
+    if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > maxTtl) {
+      throw new RangeError(`ttlSeconds must be an integer between 1 and ${maxTtl}`);
+    }
+    if (!Number.isSafeInteger(input.interfaceResolvedRevision) || input.interfaceResolvedRevision < 1) {
+      throw new RangeError("interfaceResolvedRevision must be a positive safe integer");
+    }
+    this.#pruneExpired(this.#interfaceTokens);
+    const expiresAt = this.#now() + ttlSeconds * 1_000;
+    const accessToken = `${INTERFACE_OAUTH_TOKEN_PREFIX}${randomToken()}`;
+    const grant: InterfaceOAuthGrant = {
+      subject: input.subject,
+      audience: input.audience,
+      scope: input.scope,
+      workspaceId: input.workspaceId,
+      ...(input.capsuleId !== undefined ? { capsuleId: input.capsuleId } : {}),
+      interfaceId: input.interfaceId,
+      interfaceBindingId: input.interfaceBindingId,
+      interfaceResolvedRevision: input.interfaceResolvedRevision,
+      ...(input.interfaceKey !== undefined ? { interfaceKey: input.interfaceKey } : {}),
+      expiresAt,
+    };
+    this.#interfaceTokens.set(accessToken, grant);
+    return {
+      accessToken,
+      tokenType: "Bearer",
+      expiresIn: ttlSeconds,
+      expiresAt,
+      scope: grant.scope,
+      resource: grant.audience,
+      claims: interfaceOAuthClaims(grant),
+    };
   }
 
-  introspect(request: Request): Promise<Response> {
-    return request.text().then((body) => {
-      const token = new URLSearchParams(body).get("token") ?? "";
-      const grant = this.#accessTokens.get(token) ?? this.#refreshTokens.get(token);
-      if (!grant || grant.expiresAt <= Date.now()) return json({ active: false });
-      return json({ active: true, client_id: grant.clientId, sub: grant.publicSubject, scope: grant.scope, exp: Math.floor(grant.expiresAt / 1_000) });
-    });
+  revokeInterfaceToken(token: string): boolean {
+    return this.#interfaceTokens.delete(token);
+  }
+
+  revokeInterfaceTokensWhere(predicate: (grant: InterfaceOAuthGrant) => boolean): number {
+    let removed = 0;
+    for (const [token, grant] of this.#interfaceTokens) {
+      if (predicate(grant)) {
+        this.#interfaceTokens.delete(token);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  async revoke(request: Request): Promise<Response> {
+    const form = await readForm(request);
+    if (form instanceof Response) return form;
+    const token = form.get("token");
+    if (token) {
+      this.#accessTokens.delete(token);
+      this.#refreshTokens.delete(token);
+      this.#interfaceTokens.delete(token);
+    }
+    return new Response(null, { status: 200, headers: NO_STORE_HEADERS });
+  }
+
+  async introspect(request: Request): Promise<Response> {
+    const form = await readForm(request);
+    if (form instanceof Response) return form;
+    const token = form.get("token") ?? "";
+    const resource = form.get("resource") ?? undefined;
+    const now = this.#now();
+
+    const interfaceGrant = this.#interfaceTokens.get(token);
+    if (interfaceGrant) {
+      if (interfaceGrant.expiresAt <= now || !this.#interfaceTokenValidator(interfaceGrant)) {
+        this.#interfaceTokens.delete(token);
+        return json({ active: false }, 200, NO_STORE_HEADERS);
+      }
+      if (resource !== undefined && resource !== interfaceGrant.audience) {
+        return json({ active: false }, 200, NO_STORE_HEADERS);
+      }
+      return json({
+        active: true,
+        ...interfaceOAuthClaims(interfaceGrant),
+        client_id: interfaceGrant.audience,
+        exp: Math.floor(interfaceGrant.expiresAt / 1_000),
+      }, 200, NO_STORE_HEADERS);
+    }
+
+    const accessGrant = this.#accessTokens.get(token);
+    if (accessGrant) {
+      if (accessGrant.expiresAt <= now) {
+        this.#accessTokens.delete(token);
+        return json({ active: false }, 200, NO_STORE_HEADERS);
+      }
+      return json({
+        active: true,
+        token_use: "oauth_access",
+        client_id: accessGrant.clientId,
+        sub: accessGrant.publicSubject,
+        aud: accessGrant.clientId,
+        scope: accessGrant.scope,
+        exp: Math.floor(accessGrant.expiresAt / 1_000),
+      }, 200, NO_STORE_HEADERS);
+    }
+
+    const refreshGrant = this.#refreshTokens.get(token);
+    if (refreshGrant) {
+      if (refreshGrant.expiresAt <= now) {
+        this.#refreshTokens.delete(token);
+        return json({ active: false }, 200, NO_STORE_HEADERS);
+      }
+      return json({
+        active: true,
+        token_use: "refresh_token",
+        client_id: refreshGrant.clientId,
+        sub: refreshGrant.publicSubject,
+        aud: refreshGrant.clientId,
+        scope: refreshGrant.scope,
+        exp: Math.floor(refreshGrant.expiresAt / 1_000),
+      }, 200, NO_STORE_HEADERS);
+    }
+
+    return json({ active: false }, 200, NO_STORE_HEADERS);
   }
 
   async #authorizationCodeGrant(form: URLSearchParams): Promise<Response> {
@@ -170,7 +354,7 @@ export class DevOidcProvider {
     const verifier = form.get("code_verifier") ?? "";
     const clientId = form.get("client_id") ?? "";
     const redirectUri = form.get("redirect_uri") ?? "";
-    if (!grant || grant.expiresAt <= Date.now() || clientId !== grant.clientId || redirectUri !== grant.redirectUri || !/^[A-Za-z0-9._~-]{43,128}$/u.test(verifier)) {
+    if (!grant || grant.expiresAt <= this.#now() || clientId !== grant.clientId || redirectUri !== grant.redirectUri || !/^[A-Za-z0-9._~-]{43,128}$/u.test(verifier)) {
       return oauthError("invalid_grant", "authorization code is invalid", 400);
     }
     const actualChallenge = base64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
@@ -182,21 +366,24 @@ export class DevOidcProvider {
     const token = form.get("refresh_token") ?? "";
     const grant = this.#refreshTokens.get(token);
     this.#refreshTokens.delete(token);
-    if (!grant || grant.expiresAt <= Date.now() || form.get("client_id") !== grant.clientId) {
+    if (!grant || grant.expiresAt <= this.#now() || form.get("client_id") !== grant.clientId) {
       return oauthError("invalid_grant", "refresh token is invalid", 400);
     }
     return await this.#issueTokens(grant.clientId, grant.principal, grant.scope);
   }
 
   async #issueTokens(clientId: string, principal: DevPrincipal, scope: string, nonce?: string): Promise<Response> {
+    this.#pruneExpired(this.#accessTokens);
+    this.#pruneExpired(this.#refreshTokens);
+    const nowMs = this.#now();
     const accessToken = randomToken();
     const refreshToken = randomToken();
-    const publicSubject = await pairwiseSubject(clientId, principal.sub);
-    const accessGrant: AuthenticatedGrant = { clientId, principal, publicSubject, scope, expiresAt: Date.now() + 3_600_000 };
-    const refreshGrant: AuthenticatedGrant = { ...accessGrant, expiresAt: Date.now() + 7 * 24 * 3_600_000 };
+    const publicSubject = await derivePairwiseSubject(clientId, principal.sub);
+    const accessGrant: AuthenticatedGrant = { clientId, principal, publicSubject, scope, expiresAt: nowMs + 3_600_000 };
+    const refreshGrant: AuthenticatedGrant = { ...accessGrant, expiresAt: nowMs + 7 * 24 * 3_600_000 };
     this.#accessTokens.set(accessToken, accessGrant);
     this.#refreshTokens.set(refreshToken, refreshGrant);
-    const now = Math.floor(Date.now() / 1_000);
+    const now = Math.floor(nowMs / 1_000);
     const idToken = await this.#signJwt({
       iss: this.#origin,
       sub: publicSubject,
@@ -208,7 +395,7 @@ export class DevOidcProvider {
       name: principal.name,
       ...(nonce ? { nonce } : {}),
     });
-    return json({ access_token: accessToken, token_type: "Bearer", expires_in: 3_600, refresh_token: refreshToken, id_token: idToken, scope }, 200, { "cache-control": "no-store", pragma: "no-cache" });
+    return json({ access_token: accessToken, token_type: "Bearer", expires_in: 3_600, refresh_token: refreshToken, id_token: idToken, scope }, 200, NO_STORE_HEADERS);
   }
 
   async #signJwt(claims: Record<string, unknown>): Promise<string> {
@@ -230,11 +417,67 @@ export class DevOidcProvider {
     if (this.#allowedRedirectUris.has(url.toString())) return true;
     return url.protocol === "http:" && isLoopbackHost(url.hostname);
   }
+
+  #pruneExpired<T extends { readonly expiresAt: number }>(store: Map<string, T>): void {
+    if (store.size < PRUNE_THRESHOLD) return;
+    const now = this.#now();
+    for (const [key, entry] of store) {
+      if (entry.expiresAt <= now) store.delete(key);
+    }
+  }
+}
+
+export function interfaceOAuthClaims(grant: InterfaceOAuthGrant): Record<string, unknown> {
+  return {
+    sub: grant.subject,
+    aud: grant.audience,
+    scope: grant.scope,
+    token_use: "interface_oauth",
+    takosumi: {
+      workspace_id: grant.workspaceId,
+      ...(grant.capsuleId !== undefined ? { capsule_id: grant.capsuleId } : {}),
+      interface_id: grant.interfaceId,
+      interface_binding_id: grant.interfaceBindingId,
+      interface_resolved_revision: grant.interfaceResolvedRevision,
+      ...(grant.interfaceKey !== undefined ? { interface_key: grant.interfaceKey } : {}),
+    },
+  };
+}
+
+export async function derivePairwiseSubject(clientId: string, subject: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${clientId}\0${subject}`)));
+  return `tsub_${base64Url(digest).slice(0, 32)}`;
+}
+
+export function safeEqual(left: string, right: string): boolean {
+  const leftBytes = new TextEncoder().encode(left);
+  const rightBytes = new TextEncoder().encode(right);
+  const maxLength = Math.max(leftBytes.length, rightBytes.length);
+  let diff = leftBytes.length ^ rightBytes.length;
+  for (let index = 0; index < maxLength; index += 1) {
+    diff |= (leftBytes[index] ?? 0) ^ (rightBytes[index] ?? 0);
+  }
+  return diff === 0;
+}
+
+async function readForm(request: Request): Promise<URLSearchParams | Response> {
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > MAX_FORM_BODY_BYTES) {
+    return oauthError("invalid_request", "request body is too large", 413);
+  }
+  const buffer = await request.arrayBuffer();
+  if (buffer.byteLength > MAX_FORM_BODY_BYTES) {
+    return oauthError("invalid_request", "request body is too large", 413);
+  }
+  return new URLSearchParams(new TextDecoder().decode(buffer));
 }
 
 function bearer(request: Request): string | null {
-  const match = /^Bearer ([A-Za-z0-9._~-]+)$/u.exec(request.headers.get("authorization") ?? "");
-  return match?.[1] ?? null;
+  const raw = request.headers.get("authorization")?.trim() ?? "";
+  if (raw.length === 0 || raw.length > MAX_BEARER_TOKEN_LENGTH + 16) return null;
+  const match = /^Bearer\s+([A-Za-z0-9._~-]+)$/iu.exec(raw);
+  const token = match?.[1];
+  return token && token.length <= MAX_BEARER_TOKEN_LENGTH ? token : null;
 }
 
 function randomToken(): string {
@@ -245,18 +488,6 @@ function randomToken(): string {
 
 function base64Url(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("base64url");
-}
-
-async function pairwiseSubject(clientId: string, subject: string): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${clientId}\0${subject}`)));
-  return `tsub_${base64Url(digest).slice(0, 32)}`;
-}
-
-function safeEqual(left: string, right: string): boolean {
-  if (left.length !== right.length) return false;
-  let result = 0;
-  for (let index = 0; index < left.length; index += 1) result |= left.charCodeAt(index) ^ right.charCodeAt(index);
-  return result === 0;
 }
 
 function ecdsaJoseSignature(signature: Uint8Array): Uint8Array {
@@ -287,8 +518,16 @@ function isLoopbackHost(hostname: string): boolean {
   return normalized === "localhost" || normalized.endsWith(".localhost") || normalized === "127.0.0.1" || normalized === "::1";
 }
 
+function invalidTokenChallenge(): Response {
+  return json(
+    { error: "invalid_token", error_description: "access token is invalid or expired" },
+    401,
+    { "www-authenticate": 'Bearer error="invalid_token"', ...NO_STORE_HEADERS },
+  );
+}
+
 function oauthError(error: string, description: string, status: number): Response {
-  return json({ error, error_description: description }, status, { "cache-control": "no-store" });
+  return json({ error, error_description: description }, status, NO_STORE_HEADERS);
 }
 
 function json(value: unknown, status = 200, headers: HeadersInit = {}): Response {

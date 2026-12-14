@@ -11,6 +11,7 @@
   "scripts": {
     "dev": "bun --watch src/index.ts",
     "start": "bun src/index.ts",
+    "mcp:smoke": "bun src/index.ts mcp-smoke",
     "test": "bun test",
     "check:types": "bunx tsc --noEmit",
     "fmt:check": "git diff --check $(git hash-object -t tree /dev/null) -- .",
