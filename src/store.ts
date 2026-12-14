@@ -203,20 +203,171 @@ export class DevStore {
     return this.#state.interfaces.find((entry) => entry.metadata.id === idValue);
   }
 
+  findInterfacesByKeyOrName(
+    workspaceId: string,
+    interfaceKey: string,
+    capsuleId?: string,
+    includeRetired = false,
+  ): DevInterface[] {
+    return this.#state.interfaces.filter((entry) => {
+      if (!includeRetired && entry.status.phase === "Retired") return false;
+      if (entry.metadata.workspaceId !== workspaceId) return false;
+      if (capsuleId !== undefined && (entry.metadata.ownerRef.kind !== "Capsule" || entry.metadata.ownerRef.id !== capsuleId)) {
+        return false;
+      }
+      const key = interfaceKeyOf(entry);
+      return key === interfaceKey || entry.metadata.name === interfaceKey;
+    });
+  }
+
   async createInterface(iface: DevInterface): Promise<DevInterface> {
     this.#state.interfaces.push(iface);
     await this.#persist();
     return iface;
   }
 
+  async replaceInterface(iface: DevInterface): Promise<DevInterface | undefined> {
+    const index = this.#state.interfaces.findIndex((entry) => entry.metadata.id === iface.metadata.id);
+    if (index < 0) return undefined;
+    this.#state.interfaces[index] = iface;
+    this.#reconcileBindingsForInterface(iface);
+    await this.#persist();
+    return iface;
+  }
+
+  async updateInterfaceAtomic(
+    interfaceId: string,
+    updater: (current: DevInterface) => DevInterface,
+  ): Promise<DevInterface | undefined> {
+    const index = this.#state.interfaces.findIndex((entry) => entry.metadata.id === interfaceId);
+    const current = this.#state.interfaces[index];
+    if (!current) return undefined;
+    const updated = updater(current);
+    this.#state.interfaces[index] = updated;
+    this.#reconcileBindingsForInterface(updated);
+    await this.#persist();
+    return updated;
+  }
+
+  async retireInterface(
+    interfaceId: string,
+    guard?: (current: DevInterface) => void,
+  ): Promise<DevInterface | undefined> {
+    const index = this.#state.interfaces.findIndex((entry) => entry.metadata.id === interfaceId);
+    const current = this.#state.interfaces[index];
+    if (!current) return undefined;
+    guard?.(current);
+    if (current.status.phase === "Retired") {
+      const reconciled = this.#reconcileBindingsForInterface(current);
+      if (reconciled) await this.#persist();
+      return current;
+    }
+    const now = new Date().toISOString();
+    const nextGeneration = current.metadata.generation + 1;
+    const retired: DevInterface = {
+      ...current,
+      metadata: {
+        ...current.metadata,
+        generation: nextGeneration,
+        updatedAt: now,
+      },
+      status: {
+        phase: "Retired",
+        observedGeneration: nextGeneration,
+        resolvedRevision: current.status.resolvedRevision + 1,
+      },
+    };
+    this.#state.interfaces[index] = retired;
+    this.#reconcileBindingsForInterface(retired);
+    await this.#persist();
+    return retired;
+  }
+
+  #reconcileBindingsForInterface(iface: DevInterface): boolean {
+    const now = iface.metadata.updatedAt;
+    let changed = false;
+    for (let bindingIndex = 0; bindingIndex < this.#state.bindings.length; bindingIndex += 1) {
+      const binding = this.#state.bindings[bindingIndex]!;
+      if (binding.spec.interfaceId !== iface.metadata.id) continue;
+      if (iface.status.phase === "Retired") {
+        if (binding.status.phase !== "Revoked" || binding.status.observedInterfaceRevision !== iface.status.resolvedRevision) {
+          this.#state.bindings[bindingIndex] = {
+            ...binding,
+            metadata: {
+              ...binding.metadata,
+              generation: binding.metadata.generation + 1,
+              updatedAt: now,
+            },
+            status: {
+              phase: "Revoked",
+              observedInterfaceRevision: iface.status.resolvedRevision,
+            },
+          };
+          changed = true;
+        }
+      } else if (binding.status.phase === "Ready" && binding.status.observedInterfaceRevision !== iface.status.resolvedRevision) {
+        this.#state.bindings[bindingIndex] = {
+          ...binding,
+          metadata: {
+            ...binding.metadata,
+            updatedAt: now,
+          },
+          status: {
+            ...binding.status,
+            observedInterfaceRevision: iface.status.resolvedRevision,
+          },
+        };
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   listBindings(interfaceId: string): DevInterfaceBinding[] {
     return this.#state.bindings.filter((entry) => entry.spec.interfaceId === interfaceId);
+  }
+
+  binding(interfaceId: string, bindingId: string): DevInterfaceBinding | undefined {
+    return this.#state.bindings.find((entry) => entry.spec.interfaceId === interfaceId && entry.metadata.id === bindingId);
   }
 
   async createBinding(binding: DevInterfaceBinding): Promise<DevInterfaceBinding> {
     this.#state.bindings.push(binding);
     await this.#persist();
     return binding;
+  }
+
+  async createBindingForInterface(
+    interfaceId: string,
+    builder: (current: DevInterface) => DevInterfaceBinding,
+  ): Promise<DevInterfaceBinding | undefined> {
+    const current = this.#state.interfaces.find((entry) => entry.metadata.id === interfaceId);
+    if (!current) return undefined;
+    const binding = builder(current);
+    this.#state.bindings.push(binding);
+    await this.#persist();
+    return binding;
+  }
+
+  async revokeBinding(interfaceId: string, bindingId: string): Promise<DevInterfaceBinding | undefined> {
+    const index = this.#state.bindings.findIndex((entry) => entry.spec.interfaceId === interfaceId && entry.metadata.id === bindingId);
+    const current = this.#state.bindings[index];
+    if (!current) return undefined;
+    const updated: DevInterfaceBinding = {
+      ...current,
+      metadata: {
+        ...current.metadata,
+        generation: current.metadata.generation + 1,
+        updatedAt: new Date().toISOString(),
+      },
+      status: {
+        ...current.status,
+        phase: "Revoked",
+      },
+    };
+    this.#state.bindings[index] = updated;
+    await this.#persist();
+    return updated;
   }
 
   async #persist(): Promise<void> {
@@ -231,8 +382,12 @@ export class DevStore {
 
 function normalizeFixture(input: Partial<DevFixture>): MutableDevFixture {
   const defaults = defaultFixture();
+  const principals = [...(input.principals ?? defaults.principals)];
+  if (principals.length === 0) {
+    throw new TypeError("fixture principals must contain at least one principal");
+  }
   return {
-    principals: [...(input.principals ?? defaults.principals)],
+    principals,
     workspaces: [...(input.workspaces ?? defaults.workspaces)],
     memberships: Object.fromEntries(Object.entries(input.memberships ?? defaults.memberships).map(([key, value]) => [key, [...value]])),
     workspaceMembers: [...(input.workspaceMembers ?? [])],
@@ -243,6 +398,11 @@ function normalizeFixture(input: Partial<DevFixture>): MutableDevFixture {
     interfaces: [...(input.interfaces ?? [])],
     bindings: [...(input.bindings ?? [])],
   };
+}
+
+export function interfaceKeyOf(iface: DevInterface): string | undefined {
+  const key = iface.metadata.key?.trim() || iface.metadata.labels?.["takosumi.dev/interface-key"]?.trim();
+  return key || undefined;
 }
 
 export function id(prefix: string): string {

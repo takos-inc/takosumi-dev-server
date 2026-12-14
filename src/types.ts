@@ -76,6 +76,7 @@ export interface DevInterface {
     readonly id: string;
     readonly workspaceId: string;
     readonly name: string;
+    readonly key?: string;
     readonly ownerRef: { readonly kind: "Workspace" | "Capsule" | "Resource"; readonly id: string };
     readonly generation: number;
     readonly labels?: Readonly<Record<string, string>>;
@@ -86,13 +87,14 @@ export interface DevInterface {
     readonly type: string;
     readonly version: string;
     readonly document: unknown;
+    readonly inputs?: Readonly<Record<string, unknown>>;
     readonly access: {
       readonly visibility: "private" | "workspace" | "public";
       readonly resourceUriInput?: string;
     };
   };
   readonly status: {
-    readonly phase: "Resolved";
+    readonly phase: "Pending" | "Resolved" | "NotReady" | "Unknown" | "Terminating" | "Retired";
     readonly observedGeneration: number;
     readonly resolvedRevision: number;
     readonly resolvedInputs?: Readonly<Record<string, unknown>>;

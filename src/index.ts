@@ -1,10 +1,38 @@
 #!/usr/bin/env bun
+import { mcpSmokeUsage, parseMcpSmokeArgs, runMcpSmokeCheck } from "./mcp-smoke.ts";
 import { createDevServer } from "./server.ts";
+
+if (process.argv[2] === "mcp-smoke") {
+  const args = parseMcpSmokeArgs(process.argv.slice(3));
+  if (args.help) {
+    console.log(mcpSmokeUsage());
+    process.exit(0);
+  }
+  const result = await runMcpSmokeCheck(args);
+  if (args.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.log(`MCP smoke check passed (${result.protocolVersion})`);
+    console.log(`  MCP endpoint:   ${result.mcpUrl}`);
+    console.log(`  Dev server:     ${result.devServerOrigin}`);
+    console.log(`  Interface:      ${result.interfaceId} (revision ${result.interfaceResolvedRevision})`);
+    console.log(`  Binding:        ${result.interfaceBindingId} (scope ${result.scope})`);
+    console.log(`  Subject:        ${result.subject}`);
+    console.log(`  Tools (${result.tools.length}):      ${result.tools.join(", ") || "(none)"}`);
+    console.log("  Revocation:     verified fail-closed HTTP 401");
+  }
+  process.exit(0);
+}
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(`takosumi-dev-server
 
 Product-neutral local development server for Takosumi public contracts.
+
+Subcommands:
+  (default)                        Start the loopback development server
+  mcp-smoke [options]              Verify a local mcp.server (2025-11-25) endpoint
+                                   with Interface OAuth (taksrv_dev_* + /oauth/userinfo + RFC 9728)
 
 Environment:
   TAKOSUMI_DEV_HOST                Bind host (default: 127.0.0.1)
