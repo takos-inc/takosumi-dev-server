@@ -47,9 +47,11 @@ export interface TakosumiDevServer {
 export async function createDevServer(options: DevServerOptions = {}): Promise<TakosumiDevServer> {
   const allowNonLoopback = options.allowNonLoopback ?? false;
   const origin = normalizeOrigin(options.origin ?? "http://127.0.0.1:8792", allowNonLoopback);
-  const bootstrapToken = options.bootstrapToken?.trim() || DEFAULT_BOOTSTRAP_TOKEN;
+  const originHostname = normalizeHostname(new URL(origin).hostname);
+  const explicitBootstrapToken = options.bootstrapToken?.trim() ?? "";
+  const bootstrapToken = explicitBootstrapToken || DEFAULT_BOOTSTRAP_TOKEN;
   if (/\s/u.test(bootstrapToken) || bootstrapToken.length > 4_096) throw new TypeError("bootstrapToken must be a bounded token without whitespace");
-  if (!isLoopbackHostname(new URL(origin).hostname) && bootstrapToken.length < 32) {
+  if ((allowNonLoopback || !isLoopbackHostname(originHostname)) && (!explicitBootstrapToken || bootstrapToken.length < 32)) {
     throw new TypeError("non-loopback exposure requires an explicit bootstrapToken of at least 32 characters");
   }
   const store = await DevStore.open(options.stateFile);
@@ -86,7 +88,15 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<T
     bootstrapToken,
     store,
     async fetch(request: Request): Promise<Response> {
-      const requestUrl = new URL(request.url);
+      let requestUrl: URL;
+      try {
+        requestUrl = new URL(request.url);
+      } catch {
+        return secure(apiError("invalid_request", "request URL is invalid", 400));
+      }
+      if (!isAllowedRequestHost(request, requestUrl, originHostname)) {
+        return secure(apiError("invalid_host", "Host header is not allowed", 403));
+      }
       if (request.method === "OPTIONS") return cors(request, new Response(null, { status: 204 }), allowedOrigins);
       let response: Response;
       try {
@@ -231,6 +241,9 @@ async function route(request: Request, url: URL, context: RouteContext): Promise
       const bodyWorkspaceId = requiredString(body.workspaceId, "workspaceId", 256);
       const denied = workspaceAccess(context.store, actor.subject, bodyWorkspaceId);
       if (denied) return denied;
+      if (!legacyWorkspaceAppRole(bodyWorkspaceId, actor.subject, context)) {
+        return apiError("app_access_denied", "App management access denied", 403);
+      }
       const source = await context.store.createSource(bodyWorkspaceId, {
         name: requiredString(body.name, "name", 128),
         url: absoluteHttpUrl(body.url, "url"),
@@ -249,6 +262,9 @@ async function route(request: Request, url: URL, context: RouteContext): Promise
     if (denied) return denied;
     if (request.method === "GET") return json({ source });
     if (request.method === "PATCH") {
+      if (!legacyWorkspaceAppRole(source.workspaceId, actor.subject, context)) {
+        return apiError("app_access_denied", "App management access denied", 403);
+      }
       const body = await readObject(request);
       const updated = await context.store.updateSource(source.id, {
         ...(optionalString(body.defaultRef, 256) ? { defaultRef: optionalString(body.defaultRef, 256)! } : {}),
@@ -264,6 +280,9 @@ async function route(request: Request, url: URL, context: RouteContext): Promise
     if (!source) return apiError("not_found", "Source not found", 404);
     const denied = workspaceAccess(context.store, actor.subject, source.workspaceId);
     if (denied) return denied;
+    if (!legacyWorkspaceAppRole(source.workspaceId, actor.subject, context)) {
+      return apiError("app_access_denied", "App management access denied", 403);
+    }
     const run = await context.store.createRun({ workspaceId: source.workspaceId, type: "source_sync", status: "succeeded", requiresApproval: false, summary: "Development fixture source synchronized", createdBy: actor.subject });
     return json({ run }, 201);
   }
@@ -283,7 +302,14 @@ async function route(request: Request, url: URL, context: RouteContext): Promise
     const run = context.store.run(decode(runMatch[1]!));
     if (!run) return apiError("not_found", "Run not found", 404);
     const denied = workspaceAccess(context.store, actor.subject, run.workspaceId);
-    return denied ?? json({ run });
+    if (denied) return denied;
+    if (run.capsuleId !== undefined) {
+      const capsule = context.store.capsule(run.capsuleId);
+      if (!capsule || !appAccessRole(capsule, actor.subject, context)) {
+        return apiError("app_access_denied", "App access denied", 403);
+      }
+    }
+    return json({ run });
   }
 
   const runActionMatch = /^\/api\/v1\/runs\/([^/]+)\/(apply|approve)$/u.exec(url.pathname);
@@ -292,9 +318,11 @@ async function route(request: Request, url: URL, context: RouteContext): Promise
     if (!run) return apiError("not_found", "Run not found", 404);
     const denied = workspaceAccess(context.store, actor.subject, run.workspaceId);
     if (denied) return denied;
-    if (run.capsuleId) {
+    if (run.capsuleId !== undefined) {
       const capsule = context.store.capsule(run.capsuleId);
       if (!capsule || !appAccessRole(capsule, actor.subject, context)) return apiError("app_access_denied", "App access denied", 403);
+    } else if (!legacyWorkspaceAppRole(run.workspaceId, actor.subject, context)) {
+      return apiError("app_access_denied", "App management access denied", 403);
     }
     if (runActionMatch[2] === "apply" && run.capsuleId) await context.store.activateCapsule(run.capsuleId);
     return json({ run: { ...run, status: "succeeded", requiresApproval: false } });
@@ -307,6 +335,23 @@ async function route(request: Request, url: URL, context: RouteContext): Promise
 
   const interfaceMatch = /^\/(?:api\/)?v1\/interfaces\/([^/]+)$/u.exec(url.pathname);
   if (interfaceMatch) {
+    if (request.method === "GET" && !actor.bootstrap) {
+      const permission = singlePermissionParam(url);
+      if (!permission) {
+        return apiError("invalid_request", "permission query parameter is required", 400);
+      }
+      const iface = context.store.interface(decode(interfaceMatch[1]!));
+      if (
+        !iface ||
+        !context.store.workspace(iface.metadata.workspaceId) ||
+        !context.store.canAccessWorkspace(actor.subject, iface.metadata.workspaceId) ||
+        iface.status.phase === "Retired" ||
+        !hasReadyPrincipalBinding(context.store, iface.metadata.id, actor.publicSubject, permission)
+      ) {
+        return apiError("not_found", "Interface not found", 404);
+      }
+      return withEtag(iface, 200);
+    }
     const iface = context.store.interface(decode(interfaceMatch[1]!));
     if (!iface) return apiError("not_found", "Interface not found", 404);
     const denied = workspaceAccess(context.store, actor.subject, iface.metadata.workspaceId);
@@ -324,7 +369,7 @@ async function route(request: Request, url: URL, context: RouteContext): Promise
     if (denied) return denied;
     if (request.method === "GET") {
       const permission = url.searchParams.get("permission");
-      return json({ bindings: context.store.listBindings(iface.metadata.id).filter((binding) => binding.status.phase === "Ready" && (!permission || binding.spec.permissions.includes(permission)) && (actor.bootstrap || binding.spec.subjectRef.id === actor.publicSubject)) });
+      return json({ bindings: context.store.listBindings(iface.metadata.id).filter((binding) => binding.status.phase === "Ready" && (!permission || binding.spec.permissions.includes(permission)) && (actor.bootstrap || (binding.spec.subjectRef.kind === "Principal" && binding.spec.subjectRef.id === actor.publicSubject))) });
     }
     if (request.method === "POST") {
       if (!actor.bootstrap) return apiError("forbidden", "bootstrap token is required to create bindings", 403);
@@ -371,7 +416,7 @@ async function route(request: Request, url: URL, context: RouteContext): Promise
     if (request.method === "GET") {
       const binding = context.store.binding(iface.metadata.id, bindingId);
       if (!binding) return apiError("not_found", "InterfaceBinding not found", 404);
-      if (!actor.bootstrap && binding.spec.subjectRef.id !== actor.publicSubject) {
+      if (!actor.bootstrap && (binding.spec.subjectRef.kind !== "Principal" || binding.spec.subjectRef.id !== actor.publicSubject)) {
         return apiError("forbidden", "InterfaceBinding access denied", 403);
       }
       return json(binding);
@@ -441,7 +486,7 @@ async function route(request: Request, url: URL, context: RouteContext): Promise
       }
       const requiredPermission = iface.spec.type === "interface.ui.surface" ? "ui.open" : iface.spec.type === "ui.surface" ? "open" : null;
       if (!requiredPermission) return false;
-      return context.store.listBindings(iface.metadata.id).some((binding) => binding.status.phase === "Ready" && (actor.bootstrap || binding.spec.subjectRef.id === actor.publicSubject) && binding.spec.permissions.includes(requiredPermission));
+      return context.store.listBindings(iface.metadata.id).some((binding) => binding.status.phase === "Ready" && (actor.bootstrap || (binding.spec.subjectRef.kind === "Principal" && binding.spec.subjectRef.id === actor.publicSubject)) && binding.spec.permissions.includes(requiredPermission));
     });
     return json({ interfaces });
   }
@@ -685,15 +730,34 @@ async function devRevokeInterfaceToken(request: Request, actor: Actor, context: 
   return json({ revoked }, 200, NO_STORE_HEADERS);
 }
 
+function singlePermissionParam(url: URL): string | null {
+  const values = url.searchParams.getAll("permission");
+  if (values.length !== 1) return null;
+  const permission = values[0]!;
+  return PERMISSION_PATTERN.test(permission) ? permission : null;
+}
+
+function hasReadyPrincipalBinding(store: DevStore, interfaceId: string, subject: string, permission: string): boolean {
+  return store.listBindings(interfaceId).some((binding) =>
+    binding.status.phase === "Ready" &&
+    binding.spec.subjectRef.kind === "Principal" &&
+    binding.spec.subjectRef.id === subject &&
+    binding.spec.permissions.includes(permission),
+  );
+}
+
 function listInterfaces(url: URL, actor: Actor, context: RouteContext): Response {
   const workspaceId = url.searchParams.get("workspaceId") ?? "";
   const denied = workspaceAccess(context.store, actor.subject, workspaceId);
   if (denied) return denied;
-  const permission = url.searchParams.get("permission");
+  const permission = actor.bootstrap ? url.searchParams.get("permission") : singlePermissionParam(url);
+  if (!actor.bootstrap && !permission) {
+    return apiError("invalid_request", "permission query parameter is required", 400);
+  }
   const keyFilter = url.searchParams.get("key");
   const capsuleIdFilter = url.searchParams.get("capsuleId");
   const phaseFilter = url.searchParams.get("phase");
-  const includeRetired = url.searchParams.get("includeRetired") === "true" || phaseFilter === "Retired";
+  const includeRetired = actor.bootstrap && (url.searchParams.get("includeRetired") === "true" || phaseFilter === "Retired");
   const interfaces = context.store.listInterfaces(workspaceId).filter((iface) =>
     (includeRetired || iface.status.phase !== "Retired") &&
     (!url.searchParams.get("type") || iface.spec.type === url.searchParams.get("type")) &&
@@ -702,7 +766,7 @@ function listInterfaces(url: URL, actor: Actor, context: RouteContext): Response
     (!url.searchParams.get("ownerId") || iface.metadata.ownerRef.id === url.searchParams.get("ownerId")) &&
     (!capsuleIdFilter || (iface.metadata.ownerRef.kind === "Capsule" && iface.metadata.ownerRef.id === capsuleIdFilter)) &&
     (!keyFilter || interfaceKeyOf(iface) === keyFilter) &&
-    (actor.bootstrap || !permission || context.store.listBindings(iface.metadata.id).some((binding) => binding.status.phase === "Ready" && binding.spec.subjectRef.id === actor.publicSubject && binding.spec.permissions.includes(permission)))
+    (actor.bootstrap || hasReadyPrincipalBinding(context.store, iface.metadata.id, actor.publicSubject, permission!))
   );
   return json({ interfaces });
 }
@@ -1160,9 +1224,33 @@ function normalizeOrigin(raw: string, allowNonLoopback: boolean): string {
   return url.origin;
 }
 
+function normalizeHostname(hostname: string): string {
+  return hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+}
+
 function isLoopbackHostname(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+  const host = normalizeHostname(hostname);
   return host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1" || host === "::1";
+}
+
+function isAllowedRequestHost(request: Request, requestUrl: URL, originHostname: string): boolean {
+  const urlHost = normalizeHostname(requestUrl.hostname);
+  const allowed = urlHost === originHostname || (isLoopbackHostname(originHostname) && isLoopbackHostname(urlHost));
+  if (!allowed) return false;
+  const rawHost = request.headers.get("host");
+  if (rawHost === null) return true;
+  if (rawHost.length === 0 || /[\s,/@?#\\]/u.test(rawHost) || !/^(?:[^:[\]]+|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?$/u.test(rawHost)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(`http://${rawHost}`);
+    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+      return false;
+    }
+    return normalizeHostname(parsed.hostname) === urlHost;
+  } catch {
+    return false;
+  }
 }
 
 function ownerKind(value: unknown): "Workspace" | "Capsule" | "Resource" {

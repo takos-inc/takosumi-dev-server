@@ -139,7 +139,30 @@ describe("product-neutral fixture control", () => {
       const plan = await request(server, "/api/v1/capsules/cap_fixture/plan", { method: "POST", headers: bootstrapHeaders, body: "{}" });
       expect(plan.status).toBe(201);
       const run = (await plan.json() as { run: { id: string } }).run;
+      expect((await request(server, `/api/v1/runs/${run.id}`, { headers: bootstrapHeaders })).status).toBe(200);
       expect((await request(server, `/api/v1/runs/${run.id}/apply`, { method: "POST", headers: bootstrapHeaders, body: "{}" })).status).toBe(200);
+
+      // Active legacy Workspace admin can manage Workspace Sources
+      const createdSource = await request(server, "/api/v1/sources", {
+        method: "POST",
+        headers: bootstrapHeaders,
+        body: JSON.stringify({ workspaceId: "ws_local", name: "admin-source", url: "https://example.test/admin.git" }),
+      });
+      expect(createdSource.status).toBe(201);
+      const sourceId = ((await createdSource.json()) as { source: { id: string } }).source.id;
+      const patchedSource = await request(server, `/api/v1/sources/${sourceId}`, {
+        method: "PATCH",
+        headers: bootstrapHeaders,
+        body: JSON.stringify({ defaultRef: "release", defaultPath: "app" }),
+      });
+      expect(patchedSource.status).toBe(200);
+      expect((await patchedSource.json() as { source: { defaultRef: string; defaultPath: string } }).source).toEqual(
+        expect.objectContaining({ defaultRef: "release", defaultPath: "app" }),
+      );
+      const synced = await request(server, `/api/v1/sources/${sourceId}/sync`, { method: "POST", headers: bootstrapHeaders, body: "{}" });
+      expect(synced.status).toBe(201);
+      const syncRun = (await synced.json() as { run: { id: string } }).run;
+      expect((await request(server, `/api/v1/runs/${syncRun.id}`, { headers: bootstrapHeaders })).status).toBe(200);
     } finally {
       await close();
     }
@@ -179,11 +202,18 @@ describe("product-neutral fixture control", () => {
         fixture.workspaceMembers = [{ workspaceId: "ws_local", accountId: "tsub_local", roles: ["admin"], status: "invited" }];
       }
       fixture.sources = [{ id: "src_fixture", workspaceId: "ws_local", name: "Fixture source", url: "https://example.test/app.git", defaultRef: "main", defaultPath: ".", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" }];
-      fixture.runs = [{ id: "run_fixture", workspaceId: "ws_local", capsuleId: "cap_fixture", type: "plan", status: "succeeded", requiresApproval: false, summary: "Fixture plan", createdBy: "tsub_owner", createdAt: "2026-01-01T00:00:00.000Z" }];
+      fixture.runs = [
+        { id: "run_fixture", workspaceId: "ws_local", capsuleId: "cap_fixture", type: "plan", status: "succeeded", requiresApproval: false, summary: "Fixture plan", createdBy: "tsub_owner", createdAt: "2026-01-01T00:00:00.000Z" },
+        { id: "run_orphan", workspaceId: "ws_local", capsuleId: "cap_missing", type: "plan", status: "succeeded", requiresApproval: false, summary: "Orphan plan", createdBy: "tsub_owner", createdAt: "2026-01-01T00:00:00.000Z" },
+        { id: "run_sync", workspaceId: "ws_local", type: "source_sync", status: "succeeded", requiresApproval: false, summary: "Source sync", createdBy: "tsub_owner", createdAt: "2026-01-01T00:00:00.000Z" },
+      ];
       (fixture.capsules as Array<Record<string, unknown>>)[0]!.status = "pending";
       const { server, close } = await serverWithFixture(fixture);
       try {
         expect((await json(server, "/api/v1/workspaces/ws_local", { headers: bootstrapHeaders })).workspace).toBeDefined();
+        expect((await json(server, "/api/v1/sources?workspaceId=ws_local", { headers: bootstrapHeaders })).sources).toHaveLength(1);
+        expect((await json(server, "/api/v1/sources/src_fixture", { headers: bootstrapHeaders })).source).toEqual(expect.objectContaining({ id: "src_fixture" }));
+        expect((await json(server, "/api/v1/runs/run_sync", { headers: bootstrapHeaders })).run).toEqual(expect.objectContaining({ id: "run_sync", type: "source_sync" }));
         expect((await json(server, "/api/v1/apps", { headers: bootstrapHeaders })).apps).toEqual([]);
         expect((await json(server, "/api/v1/workspaces/ws_local/capsules", { headers: bootstrapHeaders })).capsules).toEqual([]);
         for (const [path, method, body] of [
@@ -191,14 +221,23 @@ describe("product-neutral fixture control", () => {
           ["/api/v1/capsules/cap_fixture/members", "GET", undefined],
           ["/api/v1/capsules/cap_fixture/plan", "POST", "{}"],
           ["/api/v1/workspaces/ws_local/capsules", "POST", JSON.stringify({ name: "forbidden", sourceId: "src_fixture" })],
+          ["/api/v1/runs/run_fixture", "GET", undefined],
+          ["/api/v1/runs/run_orphan", "GET", undefined],
           ["/api/v1/runs/run_fixture/apply", "POST", "{}"],
           ["/api/v1/runs/run_fixture/approve", "POST", "{}"],
+          ["/api/v1/runs/run_sync/apply", "POST", "{}"],
+          ["/api/v1/sources", "POST", JSON.stringify({ workspaceId: "ws_local", name: "forbidden-src", url: "https://example.test/evil.git" })],
+          ["/api/v1/sources/src_fixture", "PATCH", JSON.stringify({ defaultRef: "pwned", defaultPath: "evil" })],
+          ["/api/v1/sources/src_fixture/sync", "POST", "{}"],
         ] as const) {
           const response = await request(server, path, { method, headers: bootstrapHeaders, ...(body ? { body } : {}) });
-          expect({ path, status: response.status }).toEqual({ path, status: 403 });
+          expect({ path, method, status: response.status }).toEqual({ path, method, status: 403 });
+          expect(await response.json()).toEqual(expect.objectContaining({ error: "app_access_denied" }));
         }
         expect(server.store.capsules()).toHaveLength(1);
         expect(server.store.capsule("cap_fixture")?.status).toBe("pending");
+        expect(server.store.listSources("ws_local")).toHaveLength(1);
+        expect(server.store.source("src_fixture")).toEqual(expect.objectContaining({ defaultRef: "main", defaultPath: "." }));
       } finally {
         await close();
       }
@@ -251,20 +290,28 @@ describe("product-neutral fixture control", () => {
   });
 
   test("does not let legacy Workspace membership grant access past explicit app membership", async () => {
-    const fixture = ownershipFixture("member");
-    const capsules = fixture.capsules as Array<Record<string, unknown>>;
-    capsules[0]!.ownerAccountId = "tsub_owner";
-    fixture.capsuleMembers = [];
-    const { server, close } = await serverWithFixture(fixture);
-    try {
-      expect((await json(server, "/api/v1/apps", { headers: bootstrapHeaders })).apps).toEqual([]);
-      const capsule = await request(server, "/api/v1/capsules/cap_fixture", { headers: bootstrapHeaders });
-      expect(capsule.status).toBe(403);
-      expect(await capsule.json()).toEqual(expect.objectContaining({ error: "app_access_denied" }));
-      const legacyCapsules = await json(server, "/api/v1/workspaces/ws_local/capsules", { headers: bootstrapHeaders });
-      expect(legacyCapsules.capsules).toEqual([]);
-    } finally {
-      await close();
+    for (const actorRole of ["member", "admin"] as const) {
+      const fixture = ownershipFixture(actorRole);
+      const capsules = fixture.capsules as Array<Record<string, unknown>>;
+      capsules[0]!.ownerAccountId = "tsub_owner";
+      fixture.capsuleMembers = [];
+      fixture.runs = [
+        { id: "run_fixture", workspaceId: "ws_local", capsuleId: "cap_fixture", type: "plan", status: "succeeded", requiresApproval: false, summary: "Fixture plan", createdBy: "tsub_owner", createdAt: "2026-01-01T00:00:00.000Z" },
+      ];
+      const { server, close } = await serverWithFixture(fixture);
+      try {
+        expect((await json(server, "/api/v1/apps", { headers: bootstrapHeaders })).apps).toEqual([]);
+        const capsule = await request(server, "/api/v1/capsules/cap_fixture", { headers: bootstrapHeaders });
+        expect(capsule.status).toBe(403);
+        expect(await capsule.json()).toEqual(expect.objectContaining({ error: "app_access_denied" }));
+        const run = await request(server, "/api/v1/runs/run_fixture", { headers: bootstrapHeaders });
+        expect(run.status).toBe(403);
+        expect(await run.json()).toEqual(expect.objectContaining({ error: "app_access_denied" }));
+        const legacyCapsules = await json(server, "/api/v1/workspaces/ws_local/capsules", { headers: bootstrapHeaders });
+        expect(legacyCapsules.capsules).toEqual([]);
+      } finally {
+        await close();
+      }
     }
   });
 
@@ -302,12 +349,128 @@ describe("product-neutral fixture control", () => {
   });
 
   test("rejects a non-loopback server origin by default", async () => {
-    expect(createDevServer({ origin: "http://0.0.0.0:8792" })).rejects.toThrow("allowNonLoopback");
+    await expect(createDevServer({ origin: "http://0.0.0.0:8792" })).rejects.toThrow("allowNonLoopback");
   });
 
   test("requires a strong explicit bootstrap token for non-loopback exposure", async () => {
-    expect(createDevServer({ origin: "http://0.0.0.0:8792", allowNonLoopback: true })).rejects.toThrow("at least 32");
+    await expect(createDevServer({ origin: "http://0.0.0.0:8792", allowNonLoopback: true })).rejects.toThrow("at least 32");
+    await expect(createDevServer({ origin: "http://localhost:8792", allowNonLoopback: true })).rejects.toThrow("at least 32");
+    await expect(createDevServer({ origin: "http://127.0.0.1:8792", allowNonLoopback: true, bootstrapToken: "short-token" })).rejects.toThrow("at least 32");
+    await expect(createDevServer({ origin: "http://localhost:8792", allowNonLoopback: true, bootstrapToken: "   " })).rejects.toThrow("at least 32");
     expect((await createDevServer({ origin: "http://0.0.0.0:8792", allowNonLoopback: true, bootstrapToken: "x".repeat(32) })).origin).toBe("http://0.0.0.0:8792");
+    const containerForwarded = await createDevServer({ origin: "http://localhost:8792", allowNonLoopback: true, bootstrapToken: "x".repeat(32) });
+    expect(containerForwarded.origin).toBe("http://localhost:8792");
+    expect((await containerForwarded.fetch(new Request("http://localhost:8792/healthz"))).status).toBe(200);
+  });
+
+  test("CLI fails closed when binding non-loopback without explicit 32+ char token even with loopback origin", async () => {
+    const runCli = async (env: Record<string, string | undefined>): Promise<{ exitCode: number; stderr: string }> => {
+      const mergedEnv: Record<string, string> = {};
+      for (const [key, value] of Object.entries(process.env)) {
+        if (value !== undefined && !key.startsWith("TAKOSUMI_DEV_")) mergedEnv[key] = value;
+      }
+      for (const [key, value] of Object.entries(env)) {
+        if (value !== undefined) mergedEnv[key] = value;
+      }
+      const proc = Bun.spawn([process.execPath, "src/index.ts"], {
+        cwd: join(import.meta.dir, ".."),
+        env: mergedEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const exitCode = await proc.exited;
+      const stderr = await new Response(proc.stderr).text();
+      return { exitCode, stderr };
+    };
+
+    const missingToken = await runCli({
+      TAKOSUMI_DEV_HOST: "0.0.0.0",
+      TAKOSUMI_DEV_ALLOW_NON_LOOPBACK: "1",
+      TAKOSUMI_DEV_ORIGIN: "http://localhost:8792",
+    });
+    expect(missingToken.exitCode).not.toBe(0);
+    expect(missingToken.stderr).toContain("at least 32");
+
+    const defaultToken = await runCli({
+      TAKOSUMI_DEV_HOST: "0.0.0.0",
+      TAKOSUMI_DEV_ALLOW_NON_LOOPBACK: "1",
+      TAKOSUMI_DEV_ORIGIN: "http://localhost:8792",
+      TAKOSUMI_DEV_TOKEN: "takosumi-dev-token",
+    });
+    expect(defaultToken.exitCode).not.toBe(0);
+    expect(defaultToken.stderr).toContain("at least 32");
+
+    const disallowedBind = await runCli({
+      TAKOSUMI_DEV_HOST: "0.0.0.0",
+      TAKOSUMI_DEV_TOKEN: "x".repeat(32),
+    });
+    expect(disallowedBind.exitCode).not.toBe(0);
+    expect(disallowedBind.stderr).toContain("TAKOSUMI_DEV_ALLOW_NON_LOOPBACK=1");
+  });
+
+  test("rejects mismatched, non-loopback, and malformed Host headers to prevent DNS rebinding", async () => {
+    const server = await createDevServer();
+
+    for (const allowedUrl of [
+      "http://127.0.0.1:8792/healthz",
+      "http://localhost:8792/healthz",
+      "http://admin.localhost:8792/healthz",
+      "http://[::1]:8792/healthz",
+    ]) {
+      const parsed = new URL(allowedUrl);
+      const res = await server.fetch(new Request(allowedUrl, { headers: { host: parsed.host } }));
+      expect({ allowedUrl, status: res.status }).toEqual({ allowedUrl, status: 200 });
+    }
+
+    // DNS rebinding attempts against GET, POST, and OPTIONS are rejected with 403, security headers, and no CORS headers
+    const rebindGet = await server.fetch(new Request("http://rebind.attacker.example:8792/api/v1/workspaces", {
+      headers: { ...bootstrapHeaders, host: "rebind.attacker.example:8792", origin: "http://localhost:3000" },
+    }));
+    expect(rebindGet.status).toBe(403);
+    expect(await rebindGet.json()).toEqual(expect.objectContaining({ error: "invalid_host" }));
+    expect(rebindGet.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(rebindGet.headers.get("access-control-allow-origin")).toBeNull();
+
+    const rebindPost = await server.fetch(new Request("http://rebind.attacker.example:8792/_dev/interface-tokens", {
+      method: "POST",
+      headers: { ...bootstrapHeaders, host: "rebind.attacker.example:8792" },
+      body: JSON.stringify({ interfaceId: "ifc_any", scope: "mcp.invoke" }),
+    }));
+    expect(rebindPost.status).toBe(403);
+    expect(rebindPost.headers.get("access-control-allow-origin")).toBeNull();
+
+    const rebindOptions = await server.fetch(new Request("http://rebind.attacker.example:8792/api/v1/workspaces", {
+      method: "OPTIONS",
+      headers: { host: "rebind.attacker.example:8792", origin: "http://localhost:3000" },
+    }));
+    expect(rebindOptions.status).toBe(403);
+    expect(rebindOptions.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(rebindOptions.headers.get("access-control-allow-origin")).toBeNull();
+
+    // Spoofed or malformed Host headers on loopback request URLs are rejected
+    for (const badHost of [
+      "rebind.attacker.example:8792",
+      "localhost:8792",
+      "",
+      "127.0.0.1:8792, rebind.attacker.example:8792",
+      "127.0.0.1:8792 evil.example",
+      "user@127.0.0.1:8792",
+      "127.0.0.1:",
+      "127.0.0.1:99999",
+    ]) {
+      const res = await server.fetch(new Request("http://127.0.0.1:8792/healthz", { headers: { host: badHost } }));
+      expect({ badHost, status: res.status }).toEqual({ badHost, status: 403 });
+    }
+
+    // Non-loopback origin restricts accepted Host to the exact configured origin hostname
+    const lanServer = await createDevServer({
+      origin: "http://dev.internal.test:8792",
+      allowNonLoopback: true,
+      bootstrapToken: "x".repeat(32),
+    });
+    expect((await lanServer.fetch(new Request("http://dev.internal.test:8792/healthz", { headers: { host: "dev.internal.test:8792" } }))).status).toBe(200);
+    expect((await lanServer.fetch(new Request("http://rebind.attacker.example:8792/healthz"))).status).toBe(403);
+    expect((await lanServer.fetch(new Request("http://127.0.0.1:8792/healthz"))).status).toBe(403);
   });
 });
 

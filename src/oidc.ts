@@ -290,7 +290,11 @@ export class DevOidcProvider {
     const form = await readForm(request);
     if (form instanceof Response) return form;
     const token = form.get("token") ?? "";
-    const resource = form.get("resource") ?? undefined;
+    const resources = form.getAll("resource");
+    if (resources.length > 1) {
+      return json({ active: false }, 200, NO_STORE_HEADERS);
+    }
+    const resource = resources[0];
     const now = this.#now();
 
     const interfaceGrant = this.#interfaceTokens.get(token);
@@ -316,6 +320,9 @@ export class DevOidcProvider {
         this.#accessTokens.delete(token);
         return json({ active: false }, 200, NO_STORE_HEADERS);
       }
+      if (resource !== undefined) {
+        return json({ active: false }, 200, NO_STORE_HEADERS);
+      }
       return json({
         active: true,
         token_use: "oauth_access",
@@ -331,6 +338,9 @@ export class DevOidcProvider {
     if (refreshGrant) {
       if (refreshGrant.expiresAt <= now) {
         this.#refreshTokens.delete(token);
+        return json({ active: false }, 200, NO_STORE_HEADERS);
+      }
+      if (resource !== undefined) {
         return json({ active: false }, 200, NO_STORE_HEADERS);
       }
       return json({
