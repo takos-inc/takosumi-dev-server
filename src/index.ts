@@ -50,19 +50,24 @@ Environment:
 const hostname = process.env.TAKOSUMI_DEV_HOST?.trim() || "127.0.0.1";
 const port = parsePort(process.env.TAKOSUMI_DEV_PORT);
 const allowNonLoopback = process.env.TAKOSUMI_DEV_ALLOW_NON_LOOPBACK === "1";
-const origin = process.env.TAKOSUMI_DEV_ORIGIN?.trim() || `http://${hostForUrl(hostname)}:${port}`;
-const server = await createDevServer({
-  origin,
-  ...(process.env.TAKOSUMI_DEV_STATE_FILE?.trim() ? { stateFile: process.env.TAKOSUMI_DEV_STATE_FILE.trim() } : {}),
-  ...(process.env.TAKOSUMI_DEV_TOKEN?.trim() ? { bootstrapToken: process.env.TAKOSUMI_DEV_TOKEN.trim() } : {}),
-  ...(csv(process.env.TAKOSUMI_DEV_ALLOWED_REDIRECTS).length > 0 ? { allowedRedirectUris: csv(process.env.TAKOSUMI_DEV_ALLOWED_REDIRECTS) } : {}),
-  ...(csv(process.env.TAKOSUMI_DEV_ALLOWED_ORIGINS).length > 0 ? { allowedOrigins: csv(process.env.TAKOSUMI_DEV_ALLOWED_ORIGINS) } : {}),
-  allowNonLoopback,
-});
+const explicitBootstrapToken = process.env.TAKOSUMI_DEV_TOKEN?.trim() ?? "";
 
 if (!allowNonLoopback && !isLoopback(hostname)) {
   throw new Error("non-loopback bind requires TAKOSUMI_DEV_ALLOW_NON_LOOPBACK=1");
 }
+if ((allowNonLoopback || !isLoopback(hostname)) && explicitBootstrapToken.length < 32) {
+  throw new TypeError("non-loopback exposure requires an explicit TAKOSUMI_DEV_TOKEN of at least 32 characters");
+}
+
+const origin = process.env.TAKOSUMI_DEV_ORIGIN?.trim() || `http://${hostForUrl(hostname)}:${port}`;
+const server = await createDevServer({
+  origin,
+  ...(process.env.TAKOSUMI_DEV_STATE_FILE?.trim() ? { stateFile: process.env.TAKOSUMI_DEV_STATE_FILE.trim() } : {}),
+  ...(explicitBootstrapToken ? { bootstrapToken: explicitBootstrapToken } : {}),
+  ...(csv(process.env.TAKOSUMI_DEV_ALLOWED_REDIRECTS).length > 0 ? { allowedRedirectUris: csv(process.env.TAKOSUMI_DEV_ALLOWED_REDIRECTS) } : {}),
+  ...(csv(process.env.TAKOSUMI_DEV_ALLOWED_ORIGINS).length > 0 ? { allowedOrigins: csv(process.env.TAKOSUMI_DEV_ALLOWED_ORIGINS) } : {}),
+  allowNonLoopback,
+});
 
 Bun.serve({ hostname, port, fetch: server.fetch });
 

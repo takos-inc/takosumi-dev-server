@@ -449,6 +449,112 @@ describe("Canonical Interface declarations, updates, retirement & backwards comp
     }), 200);
     expect(listAfterRace.bindings).toEqual([]);
   });
+
+  test("enforces permission and Ready Principal binding on runtime OIDC Interface list and get reads", async () => {
+    const server = await createDevServer();
+    const session = await oauthSession(server, "runtime-iface-reader");
+
+    const createIface = async (name: string, visibility: "private" | "workspace" | "public"): Promise<DevInterface> =>
+      await readJson<DevInterface>(await request(server, "/api/v1/interfaces", {
+        method: "POST",
+        headers: bootstrapHeaders,
+        body: JSON.stringify({
+          workspaceId: "ws_local",
+          name,
+          ownerRef: { kind: "Workspace", id: "ws_local" },
+          spec: { type: "http.api", version: "v1", document: { name }, access: { visibility } },
+          resourceUri: "https://api.local.test",
+        }),
+      }), 201);
+
+    const boundPrivate = await createIface("bound-private.api", "private");
+    const unboundPrivate = await createIface("unbound-private.api", "private");
+    const unboundWorkspace = await createIface("unbound-workspace.api", "workspace");
+    const unboundPublic = await createIface("unbound-public.api", "public");
+    const serviceAccountBound = await createIface("sa-bound.api", "private");
+    const retiredBound = await createIface("retired-bound.api", "private");
+
+    await readJson<DevInterfaceBinding>(await request(server, `/api/v1/interfaces/${boundPrivate.metadata.id}/bindings`, {
+      method: "POST",
+      headers: bootstrapHeaders,
+      body: JSON.stringify({ subjectRef: { kind: "Principal", id: session.subject }, permissions: ["invoke"], delivery: { type: "oauth2" } }),
+    }), 201);
+    await readJson<DevInterfaceBinding>(await request(server, `/api/v1/interfaces/${serviceAccountBound.metadata.id}/bindings`, {
+      method: "POST",
+      headers: bootstrapHeaders,
+      body: JSON.stringify({ subjectRef: { kind: "ServiceAccount", id: session.subject }, permissions: ["invoke"], delivery: { type: "oauth2" } }),
+    }), 201);
+    await readJson<DevInterfaceBinding>(await request(server, `/api/v1/interfaces/${retiredBound.metadata.id}/bindings`, {
+      method: "POST",
+      headers: bootstrapHeaders,
+      body: JSON.stringify({ subjectRef: { kind: "Principal", id: session.subject }, permissions: ["invoke"], delivery: { type: "oauth2" } }),
+    }), 201);
+    const retiredGet = await request(server, `/api/v1/interfaces/${retiredBound.metadata.id}`, {
+      headers: { authorization: bootstrapHeaders.authorization },
+    });
+    await readJson<DevInterface>(await request(server, `/api/v1/interfaces/${retiredBound.metadata.id}`, {
+      method: "DELETE",
+      headers: { ...bootstrapHeaders, "if-match": retiredGet.headers.get("etag")! },
+    }), 200);
+
+    const runtimeHeaders = { authorization: `Bearer ${session.accessToken}` };
+
+    // Runtime OIDC list and get require a valid permission query parameter
+    for (const path of [
+      "/api/v1/interfaces?workspaceId=ws_local",
+      "/v1/interfaces?workspaceId=ws_local&permission=bad%20perm",
+      "/v1/interfaces?workspaceId=ws_local&permission=invoke&permission=other",
+      `/api/v1/interfaces/${boundPrivate.metadata.id}`,
+      `/v1/interfaces/${unboundPrivate.metadata.id}`,
+      `/api/v1/interfaces/${boundPrivate.metadata.id}?permission=bad%20perm`,
+      `/api/v1/interfaces/${boundPrivate.metadata.id}?permission=invoke&permission=other`,
+    ]) {
+      const res = await request(server, path, { headers: runtimeHeaders });
+      expect({ path, status: res.status }).toEqual({ path, status: 400 });
+    }
+
+    // Runtime list returns ONLY Interfaces with a Ready Principal binding granting the requested permission
+    const listed = await readJson<{ interfaces: DevInterface[] }>(
+      await request(server, "/api/v1/interfaces?workspaceId=ws_local&permission=invoke&includeRetired=true", { headers: runtimeHeaders }),
+      200,
+    );
+    expect(listed.interfaces.map((entry) => entry.metadata.id)).toEqual([boundPrivate.metadata.id]);
+
+    // Runtime GET returns 404 (not an ID oracle) for unbound private/workspace/public, wrong permission, non-Principal binding, retired, and missing IDs
+    for (const path of [
+      `/api/v1/interfaces/${unboundPrivate.metadata.id}?permission=invoke`,
+      `/v1/interfaces/${unboundWorkspace.metadata.id}?permission=invoke`,
+      `/api/v1/interfaces/${unboundPublic.metadata.id}?permission=invoke`,
+      `/api/v1/interfaces/${serviceAccountBound.metadata.id}?permission=invoke`,
+      `/api/v1/interfaces/${retiredBound.metadata.id}?permission=invoke`,
+      `/api/v1/interfaces/${boundPrivate.metadata.id}?permission=other`,
+      "/api/v1/interfaces/ifc_does_not_exist?permission=invoke",
+    ]) {
+      const res = await request(server, path, { headers: runtimeHeaders });
+      expect({ path, status: res.status }).toEqual({ path, status: 404 });
+      expect(await res.json()).toEqual(expect.objectContaining({ error: "not_found" }));
+    }
+
+    // Positive control: bound runtime OIDC caller can read bound private Interface on both /api/v1 and /v1
+    for (const prefix of ["/api/v1", "/v1"]) {
+      const gotRes = await request(server, `${prefix}/interfaces/${boundPrivate.metadata.id}?permission=invoke`, { headers: runtimeHeaders });
+      expect(gotRes.headers.get("etag")).toBe('"if-1-1"');
+      const got = await readJson<DevInterface>(gotRes, 200);
+      expect(got.metadata.id).toBe(boundPrivate.metadata.id);
+    }
+
+    // Positive control: bootstrap control-plane caller can list and read all Interfaces including private without permission
+    const bootstrapList = await readJson<{ interfaces: DevInterface[] }>(
+      await request(server, "/api/v1/interfaces?workspaceId=ws_local", { headers: { authorization: bootstrapHeaders.authorization } }),
+      200,
+    );
+    expect(bootstrapList.interfaces.map((entry) => entry.metadata.id)).toContain(unboundPrivate.metadata.id);
+    const bootstrapPrivate = await readJson<DevInterface>(
+      await request(server, `/api/v1/interfaces/${unboundPrivate.metadata.id}`, { headers: { authorization: bootstrapHeaders.authorization } }),
+      200,
+    );
+    expect(bootstrapPrivate.metadata.id).toBe(unboundPrivate.metadata.id);
+  });
 });
 
 describe("Takosumi v2.6 Interface OAuth (taksrv_dev_* + /oauth/userinfo + /oauth/introspect)", () => {
@@ -645,6 +751,99 @@ describe("Takosumi v2.6 Interface OAuth (taksrv_dev_* + /oauth/userinfo + /oauth
       headers: { ...bootstrapHeaders, "if-match": currentEtag },
     })).status).toBe(200);
     expect(await introspect(retireTok, mcpUrl)).toEqual({ active: false });
+  });
+
+  test("rejects interactive OAuth access tokens and refresh tokens on resource-scoped /oauth/introspect", async () => {
+    const server = await createDevServer();
+
+    // Even when an interactive OIDC client picks client_id === mcpUrl and scope === "mcp.invoke"
+    const verifier = "r".repeat(64);
+    const challenge = Buffer.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)))).toString("base64url");
+    const redirectUri = "http://localhost:3000/callback";
+    const authorize = new URL("/oauth/authorize", origin);
+    authorize.search = new URLSearchParams({
+      response_type: "code",
+      client_id: mcpUrl,
+      redirect_uri: redirectUri,
+      scope: "mcp.invoke",
+      state: "state-res",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+    }).toString();
+    const approval = await server.fetch(new Request(authorize, { redirect: "manual" }));
+    expect(approval.status).toBe(302);
+    const code = new URL(approval.headers.get("location")!).searchParams.get("code")!;
+    const tokens = await readJson<{ access_token: string; refresh_token: string }>(
+      await request(server, "/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          client_id: mcpUrl,
+          redirect_uri: redirectUri,
+          code_verifier: verifier,
+        }),
+      }),
+      200,
+    );
+
+    // Unscoped introspection still works for interactive OAuth tokens
+    const unscopedAccess = await readJson<Record<string, unknown>>(await request(server, "/oauth/introspect", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: tokens.access_token }),
+    }), 200);
+    expect(unscopedAccess).toEqual(expect.objectContaining({ active: true, token_use: "oauth_access", client_id: mcpUrl }));
+
+    // Resource-scoped introspection MUST return { active: false } for interactive access and refresh tokens
+    for (const [token, resource] of [
+      [tokens.access_token, mcpUrl],
+      [tokens.access_token, ""],
+      [tokens.refresh_token, mcpUrl],
+      [tokens.refresh_token, ""],
+    ] as const) {
+      const res = await request(server, "/oauth/introspect", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token, resource }),
+      });
+      expect(await readJson<Record<string, unknown>>(res, 200)).toEqual({ active: false });
+    }
+
+    // Duplicate resource parameters on an otherwise valid Interface OAuth token fail closed
+    const iface = await readJson<DevInterface>(await request(server, "/api/v1/interfaces", {
+      method: "POST",
+      headers: bootstrapHeaders,
+      body: JSON.stringify({
+        workspaceId: "ws_local",
+        name: "dup-resource.mcp",
+        ownerRef: { kind: "Workspace", id: "ws_local" },
+        spec: { type: "mcp.server", version: MCP_PROTOCOL_VERSION, document: {}, access: { visibility: "workspace" } },
+        resourceUri: mcpUrl,
+      }),
+    }), 201);
+    await readJson<DevInterfaceBinding>(await request(server, `/api/v1/interfaces/${iface.metadata.id}/bindings`, {
+      method: "POST",
+      headers: bootstrapHeaders,
+      body: JSON.stringify({ subjectRef: { kind: "Principal", id: "tsub_dup" }, permissions: ["mcp.invoke"], delivery: { type: "oauth2" } }),
+    }), 201);
+    const interfaceTok = (await readJson<{ access_token: string }>(await request(server, "/_dev/interface-tokens", {
+      method: "POST",
+      headers: bootstrapHeaders,
+      body: JSON.stringify({ interfaceId: iface.metadata.id, scope: "mcp.invoke" }),
+    }), 201)).access_token;
+
+    const dupParams = new URLSearchParams();
+    dupParams.append("token", interfaceTok);
+    dupParams.append("resource", mcpUrl);
+    dupParams.append("resource", "http://127.0.0.1:9999/mcp");
+    const dupRes = await request(server, "/oauth/introspect", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: dupParams,
+    });
+    expect(await readJson<Record<string, unknown>>(dupRes, 200)).toEqual({ active: false });
   });
 
   test("dev fixture endpoint mints taksrv_dev_* tokens from persisted fixtures, enforces cross-checks, and never persists raw tokens", async () => {
