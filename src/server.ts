@@ -340,16 +340,8 @@ async function route(request: Request, url: URL, context: RouteContext): Promise
       if (!permission) {
         return apiError("invalid_request", "permission query parameter is required", 400);
       }
-      const iface = context.store.interface(decode(interfaceMatch[1]!));
-      if (
-        !iface ||
-        !context.store.workspace(iface.metadata.workspaceId) ||
-        !context.store.canAccessWorkspace(actor.subject, iface.metadata.workspaceId) ||
-        iface.status.phase === "Retired" ||
-        !hasReadyPrincipalBinding(context.store, iface.metadata.id, actor.publicSubject, permission)
-      ) {
-        return apiError("not_found", "Interface not found", 404);
-      }
+      const iface = runtimeAccessibleInterface(context.store, decode(interfaceMatch[1]!), actor.subject, actor.publicSubject, permission);
+      if (!iface) return apiError("not_found", "Interface not found", 404);
       return withEtag(iface, 200);
     }
     const iface = context.store.interface(decode(interfaceMatch[1]!));
@@ -363,16 +355,34 @@ async function route(request: Request, url: URL, context: RouteContext): Promise
 
   const bindingsMatch = /^\/(?:api\/)?v1\/interfaces\/([^/]+)\/bindings$/u.exec(url.pathname);
   if (bindingsMatch) {
+    if (request.method === "POST" && !actor.bootstrap) {
+      return apiError("forbidden", "bootstrap token is required to create bindings", 403);
+    }
+    if (request.method !== "GET" && request.method !== "POST") return apiError("not_found", "Route not found", 404);
     const iface = context.store.interface(decode(bindingsMatch[1]!));
-    if (!iface) return apiError("not_found", "Interface not found", 404);
-    const denied = workspaceAccess(context.store, actor.subject, iface.metadata.workspaceId);
-    if (denied) return denied;
     if (request.method === "GET") {
+      if (!actor.bootstrap) {
+        const permission = singlePermissionParam(url);
+        if (!permission) return apiError("invalid_request", "permission query parameter is required", 400);
+        const accessible = runtimeAccessibleInterface(context.store, decode(bindingsMatch[1]!), actor.subject, actor.publicSubject, permission);
+        if (!accessible) return apiError("not_found", "Interface not found", 404);
+        return json({ bindings: context.store.listBindings(accessible.metadata.id).filter((binding) =>
+          binding.status.phase === "Ready" &&
+          binding.spec.subjectRef.kind === "Principal" &&
+          binding.spec.subjectRef.id === actor.publicSubject &&
+          binding.spec.permissions.includes(permission),
+        ) });
+      }
+      if (!iface) return apiError("not_found", "Interface not found", 404);
+      const denied = workspaceAccess(context.store, actor.subject, iface.metadata.workspaceId);
+      if (denied) return denied;
       const permission = url.searchParams.get("permission");
-      return json({ bindings: context.store.listBindings(iface.metadata.id).filter((binding) => binding.status.phase === "Ready" && (!permission || binding.spec.permissions.includes(permission)) && (actor.bootstrap || (binding.spec.subjectRef.kind === "Principal" && binding.spec.subjectRef.id === actor.publicSubject))) });
+      return json({ bindings: context.store.listBindings(iface.metadata.id).filter((binding) => binding.status.phase === "Ready" && (!permission || binding.spec.permissions.includes(permission))) });
     }
     if (request.method === "POST") {
-      if (!actor.bootstrap) return apiError("forbidden", "bootstrap token is required to create bindings", 403);
+      if (!iface) return apiError("not_found", "Interface not found", 404);
+      const denied = workspaceAccess(context.store, actor.subject, iface.metadata.workspaceId);
+      if (denied) return denied;
       if (iface.status.phase === "Retired") return apiError("not_ready", "Interface is Retired", 409);
       const body = await readObject(request);
       const subjectRef = record(body.subjectRef, "subjectRef");
@@ -408,21 +418,34 @@ async function route(request: Request, url: URL, context: RouteContext): Promise
 
   const bindingItemMatch = /^\/(?:api\/)?v1\/interfaces\/([^/]+)\/bindings\/([^/]+)$/u.exec(url.pathname);
   if (bindingItemMatch) {
+    if (request.method === "DELETE" && !actor.bootstrap) {
+      return apiError("forbidden", "bootstrap token is required to revoke bindings", 403);
+    }
+    if (request.method !== "GET" && request.method !== "DELETE") return apiError("not_found", "Route not found", 404);
     const iface = context.store.interface(decode(bindingItemMatch[1]!));
-    if (!iface) return apiError("not_found", "Interface not found", 404);
-    const denied = workspaceAccess(context.store, actor.subject, iface.metadata.workspaceId);
-    if (denied) return denied;
     const bindingId = decode(bindingItemMatch[2]!);
     if (request.method === "GET") {
+      if (!actor.bootstrap) {
+        const permission = singlePermissionParam(url);
+        if (!permission) return apiError("invalid_request", "permission query parameter is required", 400);
+        const accessible = runtimeAccessibleInterface(context.store, decode(bindingItemMatch[1]!), actor.subject, actor.publicSubject, permission);
+        const binding = accessible && context.store.binding(accessible.metadata.id, bindingId);
+        if (!binding || binding.status.phase !== "Ready" || binding.spec.subjectRef.kind !== "Principal" || binding.spec.subjectRef.id !== actor.publicSubject || !binding.spec.permissions.includes(permission)) {
+          return apiError("not_found", "InterfaceBinding not found", 404);
+        }
+        return json(binding);
+      }
+      if (!iface) return apiError("not_found", "Interface not found", 404);
+      const denied = workspaceAccess(context.store, actor.subject, iface.metadata.workspaceId);
+      if (denied) return denied;
       const binding = context.store.binding(iface.metadata.id, bindingId);
       if (!binding) return apiError("not_found", "InterfaceBinding not found", 404);
-      if (!actor.bootstrap && (binding.spec.subjectRef.kind !== "Principal" || binding.spec.subjectRef.id !== actor.publicSubject)) {
-        return apiError("forbidden", "InterfaceBinding access denied", 403);
-      }
       return json(binding);
     }
     if (request.method === "DELETE") {
-      if (!actor.bootstrap) return apiError("forbidden", "bootstrap token is required to revoke bindings", 403);
+      if (!iface) return apiError("not_found", "Interface not found", 404);
+      const denied = workspaceAccess(context.store, actor.subject, iface.metadata.workspaceId);
+      if (denied) return denied;
       const revoked = await context.store.revokeBinding(iface.metadata.id, bindingId);
       if (!revoked) return apiError("not_found", "InterfaceBinding not found", 404);
       context.oidc.revokeInterfaceTokensWhere((grant) => grant.interfaceId === iface.metadata.id && grant.interfaceBindingId === bindingId);
@@ -735,6 +758,23 @@ function singlePermissionParam(url: URL): string | null {
   if (values.length !== 1) return null;
   const permission = values[0]!;
   return PERMISSION_PATTERN.test(permission) ? permission : null;
+}
+
+function runtimeAccessibleInterface(store: DevStore, interfaceId: string, subject: string, publicSubject: string, permission: string): DevInterface | null {
+  const iface = store.interface(interfaceId);
+  if (
+    !iface ||
+    !store.workspace(iface.metadata.workspaceId) ||
+    !store.canAccessWorkspace(subject, iface.metadata.workspaceId) ||
+    iface.status.phase === "Retired" ||
+    !store.listBindings(iface.metadata.id).some((binding) =>
+      binding.status.phase === "Ready" &&
+      binding.spec.subjectRef.kind === "Principal" &&
+      binding.spec.subjectRef.id === publicSubject &&
+      binding.spec.permissions.includes(permission),
+    )
+  ) return null;
+  return iface;
 }
 
 function hasReadyPrincipalBinding(store: DevStore, interfaceId: string, subject: string, permission: string): boolean {

@@ -208,7 +208,7 @@ describe("Canonical Interface declarations, updates, retirement & backwards comp
     }), 201);
 
     // Individual Binding GET works on both /v1 and /api/v1
-    const gotBinding = await readJson<DevInterfaceBinding>(await request(server, `/v1/interfaces/${iface.metadata.id}/bindings/${binding.metadata.id}`, {
+    const gotBinding = await readJson<DevInterfaceBinding>(await request(server, `/v1/interfaces/${iface.metadata.id}/bindings/${binding.metadata.id}?permission=mcp.invoke`, {
       headers: { authorization: `Bearer ${session.accessToken}` },
     }), 200);
     expect(gotBinding.metadata.id).toBe(binding.metadata.id);
@@ -479,10 +479,15 @@ describe("Canonical Interface declarations, updates, retirement & backwards comp
       headers: bootstrapHeaders,
       body: JSON.stringify({ subjectRef: { kind: "Principal", id: session.subject }, permissions: ["invoke"], delivery: { type: "oauth2" } }),
     }), 201);
-    await readJson<DevInterfaceBinding>(await request(server, `/api/v1/interfaces/${serviceAccountBound.metadata.id}/bindings`, {
+    const serviceAccountBinding = await readJson<DevInterfaceBinding>(await request(server, `/api/v1/interfaces/${serviceAccountBound.metadata.id}/bindings`, {
       method: "POST",
       headers: bootstrapHeaders,
       body: JSON.stringify({ subjectRef: { kind: "ServiceAccount", id: session.subject }, permissions: ["invoke"], delivery: { type: "oauth2" } }),
+    }), 201);
+    const otherPrincipalBinding = await readJson<DevInterfaceBinding>(await request(server, `/api/v1/interfaces/${boundPrivate.metadata.id}/bindings`, {
+      method: "POST",
+      headers: bootstrapHeaders,
+      body: JSON.stringify({ subjectRef: { kind: "Principal", id: "tsub_other" }, permissions: ["invoke"], delivery: { type: "oauth2" } }),
     }), 201);
     await readJson<DevInterfaceBinding>(await request(server, `/api/v1/interfaces/${retiredBound.metadata.id}/bindings`, {
       method: "POST",
@@ -498,6 +503,17 @@ describe("Canonical Interface declarations, updates, retirement & backwards comp
     }), 200);
 
     const runtimeHeaders = { authorization: `Bearer ${session.accessToken}` };
+    const foreignWorkspace = await server.store.createWorkspace("tsub_other", { handle: "foreign", displayName: "Foreign Workspace" });
+    const foreignInterface: DevInterface = {
+      ...boundPrivate,
+      metadata: { ...boundPrivate.metadata, id: "ifc_foreign", workspaceId: foreignWorkspace.id },
+    };
+    await server.store.createInterface(foreignInterface);
+    await server.store.createBinding({
+      ...server.store.listBindings(boundPrivate.metadata.id)[0]!,
+      metadata: { ...server.store.listBindings(boundPrivate.metadata.id)[0]!.metadata, id: "ifb_foreign", workspaceId: foreignWorkspace.id },
+      spec: { ...server.store.listBindings(boundPrivate.metadata.id)[0]!.spec, interfaceId: foreignInterface.metadata.id },
+    });
 
     // Runtime OIDC list and get require a valid permission query parameter
     for (const path of [
@@ -541,6 +557,44 @@ describe("Canonical Interface declarations, updates, retirement & backwards comp
       expect(gotRes.headers.get("etag")).toBe('"if-1-1"');
       const got = await readJson<DevInterface>(gotRes, 200);
       expect(got.metadata.id).toBe(boundPrivate.metadata.id);
+
+      const bindings = await readJson<{ bindings: DevInterfaceBinding[] }>(await request(server, `${prefix}/interfaces/${boundPrivate.metadata.id}/bindings?permission=invoke`, { headers: runtimeHeaders }), 200);
+      expect(bindings.bindings.map((binding) => binding.metadata.id)).toEqual([server.store.listBindings(boundPrivate.metadata.id)[0]!.metadata.id]);
+      const item = await readJson<DevInterfaceBinding>(await request(server, `${prefix}/interfaces/${boundPrivate.metadata.id}/bindings/${bindings.bindings[0]!.metadata.id}?permission=invoke`, { headers: runtimeHeaders }), 200);
+      expect(item.spec.subjectRef).toEqual({ kind: "Principal", id: session.subject });
+
+      // Child routes use the parent's permission gate and the same non-disclosing 404 for hidden, stale, or missing records.
+      for (const path of [
+        `${prefix}/interfaces/${boundPrivate.metadata.id}/bindings?permission=other`,
+        `${prefix}/interfaces/${boundPrivate.metadata.id}/bindings/${otherPrincipalBinding.metadata.id}?permission=invoke`,
+        `${prefix}/interfaces/${serviceAccountBound.metadata.id}/bindings/${serviceAccountBinding.metadata.id}?permission=invoke`,
+        `${prefix}/interfaces/${boundPrivate.metadata.id}/bindings/${bindings.bindings[0]!.metadata.id}?permission=other`,
+        `${prefix}/interfaces/${boundPrivate.metadata.id}/bindings/ifb_missing?permission=invoke`,
+        `${prefix}/interfaces/${retiredBound.metadata.id}/bindings?permission=invoke`,
+        `${prefix}/interfaces/${foreignInterface.metadata.id}/bindings?permission=invoke`,
+        `${prefix}/interfaces/${foreignInterface.metadata.id}/bindings/ifb_foreign?permission=invoke`,
+        `${prefix}/interfaces/ifc_does_not_exist/bindings?permission=invoke`,
+        `${prefix}/interfaces/ifc_does_not_exist/bindings/ifb_missing?permission=invoke`,
+      ]) {
+        const denied = await request(server, path, { headers: runtimeHeaders });
+        expect({ path, status: denied.status }).toEqual({ path, status: 404 });
+        expect(await denied.json()).toEqual(expect.objectContaining({ error: "not_found" }));
+      }
+      for (const path of [
+        `${prefix}/interfaces/${boundPrivate.metadata.id}/bindings`,
+        `${prefix}/interfaces/ifc_does_not_exist/bindings`,
+      ]) {
+        expect((await request(server, path, { headers: runtimeHeaders })).status).toBe(400);
+      }
+      for (const [method, path] of [
+        ["POST", `${prefix}/interfaces/${boundPrivate.metadata.id}/bindings`],
+        ["POST", `${prefix}/interfaces/ifc_does_not_exist/bindings`],
+        ["DELETE", `${prefix}/interfaces/${boundPrivate.metadata.id}/bindings/${bindings.bindings[0]!.metadata.id}`],
+        ["DELETE", `${prefix}/interfaces/ifc_does_not_exist/bindings/ifb_missing`],
+      ] as const) {
+        const denied = await request(server, path, { method, headers: runtimeHeaders });
+        expect({ method, path, status: denied.status }).toEqual({ method, path, status: 403 });
+      }
     }
 
     // Positive control: bootstrap control-plane caller can list and read all Interfaces including private without permission
